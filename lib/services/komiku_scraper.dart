@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:html/parser.dart' show parse;
 import 'package:html/dom.dart';
@@ -6,7 +7,38 @@ import 'package:komikuy/models/comic_detail.dart';
 import 'package:komikuy/models/chapter.dart';
 
 class KomikuScraper {
-  static const String baseUrl = 'https://komiku.to';
+  // Fallback jika gagal mengambil dari JSON
+  static const String _fallbackBaseUrl = 'https://komiku.to';
+
+  // Cache nilai base_url yang sudah diambil
+  static String? _baseUrl;
+
+  // URL raw file JSON
+  static const String _configUrl =
+      'https://raw.githubusercontent.com/RajaSunrise/AniDong/main/komikus.json';
+
+  /// Memastikan baseUrl sudah dimuat dari JSON.
+  /// Fungsi ini hanya melakukan fetch sekali (cache).
+  static Future<void> _ensureBaseUrl() async {
+    if (_baseUrl != null) return;
+
+    try {
+      final response = await http.get(Uri.parse(_configUrl));
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        _baseUrl = data['base_url'] as String?;
+      }
+    } catch (_) {
+      // Jika gagal, biarkan _baseUrl tetap null
+    }
+
+    // Jika masih null (gagal ambil / field tidak ada), pakai fallback
+    _baseUrl ??= _fallbackBaseUrl;
+  }
+
+  /// Getter baseUrl yang aman digunakan secara sinkron.
+  /// Jika belum dimuat, akan mengembalikan fallback.
+  static String get baseUrl => _baseUrl ?? _fallbackBaseUrl;
 
   static Map<String, String> get headers => {
         'User-Agent':
@@ -46,7 +78,6 @@ class KomikuScraper {
 
     if (img == null) return '';
 
-    // Candidate attributes for real image URL
     final candidates = [
       img.attributes['data-src'],
       img.attributes['data-lazy-src'],
@@ -61,7 +92,6 @@ class KomikuScraper {
       }
     }
 
-    // Check srcset attribute
     var srcset = img.attributes['srcset'];
     if (srcset != null && srcset.isNotEmpty) {
       var firstUrl = srcset.split(',').first.trim().split(' ').first;
@@ -70,7 +100,6 @@ class KomikuScraper {
       }
     }
 
-    // Fallback to src if it's not a lazy placeholder
     var src = img.attributes['src'];
     if (src != null && src.isNotEmpty && !src.contains('lazy.jpg')) {
       return _fixUrl(src.trim());
@@ -112,7 +141,6 @@ class KomikuScraper {
         var genre = genreEl?.text.replaceAll(type, '').trim() ?? '';
 
         var latestChapter = '';
-        // Look for "Terbaru"
         var newEls = article.querySelectorAll('.new1');
         for (var newEl in newEls) {
           if (newEl.text.contains('Terbaru')) {
@@ -121,7 +149,6 @@ class KomikuScraper {
           }
         }
         if (latestChapter.isEmpty && newEls.isNotEmpty) {
-          // Fallback to last one
           latestChapter =
               newEls.last.querySelector('span:last-child')?.text.trim() ?? '';
         }
@@ -145,6 +172,7 @@ class KomikuScraper {
   }
 
   Future<Map<String, List<Comic>>> getHomeData() async {
+    await _ensureBaseUrl(); // Pastikan baseUrl sudah dimuat
     try {
       final response = await http.get(Uri.parse(baseUrl), headers: headers);
       if (response.statusCode != 200) {
@@ -156,7 +184,6 @@ class KomikuScraper {
       List<Comic> popularComics = [];
       List<Comic> latestComics = [];
 
-      // Parse Popular (Hot) - Section "Manga Populer", "Manhwa Populer", etc.
       var popularArticles = document.querySelectorAll('.ls12 .ls2');
       for (var article in popularArticles) {
         try {
@@ -184,7 +211,6 @@ class KomikuScraper {
         }
       }
 
-      // Parse Latest Updates
       var latestArticles = document.querySelectorAll('article.ls4');
       for (var article in latestArticles) {
         try {
@@ -195,8 +221,7 @@ class KomikuScraper {
           var cover = _extractImage(article);
 
           var infoEl = article.querySelector('.ls4s');
-          var infoText =
-              infoEl?.text.trim() ?? ''; // "Manhwa Fantasi 3 jam lalu"
+          var infoText = infoEl?.text.trim() ?? '';
 
           var type = 'Manga';
           if (infoText.toLowerCase().contains('manhwa')) type = 'Manhwa';
@@ -236,47 +261,42 @@ class KomikuScraper {
         'latest': latestComics,
       };
     } catch (e) {
-      // print('Error fetching home data: $e');
       rethrow;
     }
   }
 
   Future<List<Comic>> searchComics(String query) async {
-    // Use the API endpoint for search
+    await _ensureBaseUrl();
     final url = 'https://api.komiku.org/?s=$query&post_type=manga';
     try {
       return await _fetchComicList(url, errorMessage: 'Failed to search');
     } catch (e) {
-      // print('Error searching: $e');
       rethrow;
     }
   }
 
   Future<List<Comic>> getComicsByGenre(String genre) async {
+    await _ensureBaseUrl();
     final genreSlug = genre.toLowerCase();
 
-    // Fetch at least two pages concurrently to ensure >= 25 items (usually 20 items per page)
-    // Parallelizing reduces total wait time significantly.
     final page1Url = 'https://api.komiku.org/manga/page/1/?genre=$genreSlug';
     final page2Url = 'https://api.komiku.org/manga/page/2/?genre=$genreSlug';
 
     try {
       final futures = [
         _fetchComicList(page1Url),
-        _fetchComicList(page2Url)
-            .catchError((_) => <Comic>[]) // Page 2 is optional
+        _fetchComicList(page2Url).catchError((_) => <Comic>[])
       ];
 
       final resultsList = await Future.wait(futures);
       return resultsList.expand((list) => list).toList();
     } catch (e) {
-      // If page 1 fails, it will be caught here
-      // print('Error fetching comics by genre: $e');
       rethrow;
     }
   }
 
   Future<ComicDetail> getComicDetail(String url) async {
+    await _ensureBaseUrl();
     try {
       final response = await http.get(Uri.parse(url), headers: headers);
       if (response.statusCode != 200) {
@@ -293,7 +313,6 @@ class KomikuScraper {
         cover = _extractImage(coverEl);
       }
 
-      // Info Table
       var author = '';
       var status = '';
       var type = '';
@@ -311,17 +330,15 @@ class KomikuScraper {
         }
       }
 
-      // Description
       var desc = '';
       var descEls = document.querySelectorAll('#Judul p');
       for (var p in descEls) {
         if (p.className != 'j2' && p.text.length > 30) {
           desc = p.text.trim();
-          break; // Take the first long paragraph
+          break;
         }
       }
 
-      // Chapters
       List<Chapter> chapters = [];
       var chapterRows = document.querySelectorAll('#Daftar_Chapter tbody tr');
       for (var row in chapterRows) {
@@ -352,12 +369,12 @@ class KomikuScraper {
           rating: rating,
           chapters: chapters);
     } catch (e) {
-      // print('Error fetching detail: $e');
       rethrow;
     }
   }
 
   Future<List<String>> getChapterImages(String url) async {
+    await _ensureBaseUrl();
     try {
       final response = await http.get(Uri.parse(url), headers: headers);
       if (response.statusCode != 200) {
@@ -378,7 +395,6 @@ class KomikuScraper {
       }
       return images;
     } catch (e) {
-      // print('Error fetching chapter images: $e');
       rethrow;
     }
   }
