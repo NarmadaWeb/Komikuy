@@ -6,7 +6,7 @@ import 'package:komikuy/models/comic_detail.dart';
 import 'package:komikuy/models/chapter.dart';
 
 class KomikuScraper {
-  static const String baseUrl = 'https://komiku.org';
+  static const String baseUrl = 'https://komiku.to';
 
   static Map<String, String> get headers => {
         'User-Agent':
